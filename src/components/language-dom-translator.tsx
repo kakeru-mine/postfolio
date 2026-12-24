@@ -449,6 +449,20 @@ const translations: Record<string, string> = {
   "SNSで絞り込む": "Filter by platform",
   "SNS情報を再取得": "Refetch post info",
   "SNS情報を取得できませんでした。": "Couldn't fetch the post info.",
+  "情報を取得できませんでした。しばらくしてから再度お試しください。":
+    "Couldn't fetch the post info. Please try again later.",
+  "この投稿は削除されたか、存在しないため取得できませんでした。":
+    "This post was deleted or doesn't exist, so it couldn't be fetched.",
+  "このアカウントは凍結されているため、投稿を取得できませんでした。":
+    "This account is suspended, so the post couldn't be fetched.",
+  "この投稿はルール違反により削除されているため、取得できませんでした。":
+    "This post was removed for a rules violation, so it couldn't be fetched.",
+  "この投稿は非公開のため、取得できませんでした。":
+    "This post is private, so it couldn't be fetched.",
+  "この投稿のアカウントは存在しないため、取得できませんでした。":
+    "This post's account no longer exists, so it couldn't be fetched.",
+  "この投稿は取得できませんでした（削除・非公開・存在しない等の可能性があります）。":
+    "This post couldn't be fetched (it may be deleted, private, or missing).",
   "SNS情報の取得に接続できませんでした。":
     "Couldn't connect to fetch the post info.",
   "未分類": "Uncategorized",

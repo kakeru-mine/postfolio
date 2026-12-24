@@ -5,10 +5,14 @@ import { isIP } from "node:net";
 import { assertNotLiveBroadcast } from "@/lib/live-broadcast";
 import { detectPlatform } from "@/lib/platform";
 import { ensureSystemCa } from "@/lib/system-ca";
-import { fetchXContent } from "@/lib/x-content";
+import { fetchXContent, getXPostId } from "@/lib/x-content";
 import {
+  MetadataFetchError,
   PostUnavailableError,
-  detectXUnavailableReason,
+  UNAVAILABLE_MESSAGES,
+  detectUnavailableFromMeta,
+  detectYouTubeUnavailable,
+  unavailableFromStatus,
 } from "@/lib/post-unavailable";
 
 ensureSystemCa();
@@ -205,6 +209,8 @@ async function fetchYouTubeMetadata(
   url: URL,
   html: string,
 ): Promise<PlatformMetadata> {
+  const unavailable = detectYouTubeUnavailable(html);
+  if (unavailable) throw new PostUnavailableError(unavailable);
   const videoId = extractYouTubeVideoId(url);
   const videoThumbnailUrl = videoId
     ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
@@ -421,9 +427,17 @@ async function fetchTikTokPreviewMetadata(
       if (!type.includes("text/html")) continue;
 
       const html = (await response.text()).slice(0, 2_000_000);
-      const metadata = extractTikTokOgMetadata(cheerio.load(html));
+      const $ = cheerio.load(html);
+      const reason = detectUnavailableFromMeta(
+        "TIKTOK",
+        content($, ['meta[property="og:title"]']),
+        content($, ['meta[property="og:description"]']),
+      );
+      if (reason) throw new PostUnavailableError(reason);
+      const metadata = extractTikTokOgMetadata($);
       if (hasMetadata(metadata)) return metadata;
-    } catch {
+    } catch (error) {
+      if (error instanceof PostUnavailableError) throw error;
       // Try the next preview user agent.
     }
   }
@@ -436,21 +450,16 @@ function extractTikTokOgMetadata(
   const ogTitle = cleanMetadataValue(
     content($, ['meta[property="og:title"]', 'meta[name="twitter:title"]']),
   );
-  // Share pages use "TikTok · <display name>"; the generic wall uses
-  // "TikTok - Make Your Day", which carries no post information.
-  const stripped = ogTitle
-    ?.replace(/^TikTok\s*[·\-|]\s*/i, "")
-    .replace(/\s*[|·]\s*TikTok$/i, "")
-    .trim();
-  const authorName =
-    stripped && !/^make your day$/i.test(stripped) ? stripped : undefined;
+  // Share pages end in "TikTok · <display name>", sometimes after a call to
+  // action ("Watch the full video now! TikTok · ..."). Generic pages lack it.
+  const authorName = ogTitle?.match(/TikTok\s*·\s*(.+)$/i)?.[1]?.trim();
   const thumbnailUrl = content($, [
     'meta[property="og:image"]',
     'meta[name="twitter:image"]',
   ]);
 
   return {
-    title: authorName ? ogTitle : undefined,
+    title: authorName ? `TikTok · ${authorName}` : undefined,
     authorName,
     thumbnailUrl,
     mediaUrls: thumbnailUrl ? [thumbnailUrl] : [],
@@ -1053,11 +1062,26 @@ async function fetchBlueskyMetadata(url: URL): Promise<PlatformMetadata> {
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
     });
-    if (!response.ok) return {};
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as {
+        error?: string;
+      } | null;
+      if (body?.error === "NotFound") {
+        throw new PostUnavailableError(UNAVAILABLE_MESSAGES.deleted);
+      }
+      return {};
+    }
 
     const data = (await response.json()) as {
-      thread?: { post?: BlueskyPost };
+      thread?: { $type?: string; post?: BlueskyPost };
     };
+    const threadType = data.thread?.$type ?? "";
+    if (threadType.includes("notFoundPost")) {
+      throw new PostUnavailableError(UNAVAILABLE_MESSAGES.deleted);
+    }
+    if (threadType.includes("blockedPost")) {
+      throw new PostUnavailableError(UNAVAILABLE_MESSAGES.private);
+    }
     const post = data.thread?.post;
     if (!post) return {};
 
@@ -1084,7 +1108,8 @@ async function fetchBlueskyMetadata(url: URL): Promise<PlatformMetadata> {
       postText: text,
       mediaUrls: images,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof PostUnavailableError) throw error;
     return {};
   }
 }
@@ -1158,6 +1183,18 @@ async function fetchPlatformFallbackMetadata(
   };
 }
 
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (compatible; PostfolioBot/0.1; +https://example.com)";
+
+// X answers unknown user agents with an empty app shell (title "X", no Open
+// Graph tags, HTTP 200 even for deleted posts). Twitterbot gets the full tags:
+// author, text, image and the 404 / suspended placeholders.
+function pageUserAgent(url: URL) {
+  return detectPlatform(url.hostname) === "X"
+    ? "Twitterbot/1.0"
+    : DEFAULT_USER_AGENT;
+}
+
 export async function fetchUrlMetadata(rawUrl: string) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
@@ -1170,8 +1207,7 @@ export async function fetchUrlMetadata(rawUrl: string) {
       await assertPublicUrl(url);
       response = await fetch(url, {
         headers: {
-          "User-Agent":
-            "Mozilla/5.0 (compatible; PostfolioBot/0.1; +https://example.com)",
+          "User-Agent": pageUserAgent(url),
           Accept: "text/html,application/xhtml+xml",
         },
         redirect: "manual",
@@ -1182,39 +1218,45 @@ export async function fetchUrlMetadata(rawUrl: string) {
       if (![301, 302, 303, 307, 308].includes(response.status)) break;
       const location = response.headers.get("location");
       if (!location || redirectCount === 4) {
-        throw new Error("リダイレクト先を取得できませんでした。");
+        throw new MetadataFetchError();
       }
       url = new URL(location, url);
     }
 
-    if (!response) throw new Error("ページ情報を取得できませんでした。");
+    if (!response) throw new MetadataFetchError();
 
     const type = response.headers.get("content-type") ?? "";
     if (!response.ok || !type.includes("text/html")) {
-      // X serves a 404 page (still carrying Open Graph tags) for deleted or
-      // missing posts; surface that as an unavailable-post reason instead of a
-      // generic failure.
-      if (detectPlatform(url.hostname) === "X" && type.includes("text/html")) {
-        const $error = cheerio.load((await response.text()).slice(0, 500_000));
-        const reason = detectXUnavailableReason(
-          cleanMetadataValue(
-            content($error, [
-              'meta[property="og:description"]',
-              'meta[name="twitter:description"]',
-            ]),
-          ),
-          cleanMetadataValue(
-            content($error, [
-              'meta[property="og:title"]',
-              'meta[name="twitter:title"]',
-            ]),
-          ),
+      // Some platforms report a removed / missing post with a 404 (note,
+      // Substack, Pinterest) or a 404 page that still carries Open Graph tags
+      // (X). Surface those as an unavailable-post reason instead of a generic
+      // failure.
+      const errorPlatform = detectPlatform(url.hostname);
+      // Substack redirects to custom domains, so also check the original host.
+      let reason =
+        unavailableFromStatus(errorPlatform, response.status) ??
+        unavailableFromStatus(
+          detectPlatform(new URL(rawUrl).hostname),
+          response.status,
         );
-        if (reason) throw new PostUnavailableError(reason);
+      if (!reason && type.includes("text/html")) {
+        const $error = cheerio.load((await response.text()).slice(0, 500_000));
+        reason = detectUnavailableFromMeta(
+          errorPlatform,
+          content($error, [
+            'meta[property="og:title"]',
+            'meta[name="twitter:title"]',
+          ]),
+          content($error, [
+            'meta[property="og:description"]',
+            'meta[name="twitter:description"]',
+          ]),
+        );
       }
+      if (reason) throw new PostUnavailableError(reason);
       const fallbackMetadata = await fetchPlatformFallbackMetadata(url);
       if (fallbackMetadata) return fallbackMetadata;
-      throw new Error("ページ情報を取得できませんでした。");
+      throw new MetadataFetchError();
     }
 
     const html = (await response.text()).slice(0, 4_000_000);
@@ -1227,27 +1269,6 @@ export async function fetchUrlMetadata(rawUrl: string) {
     await assertNotLiveBroadcast(finalUrl, sourcePlatform, html);
     const enrichedContent =
       sourcePlatform === "X" ? await fetchXContent(finalUrl.toString()) : null;
-    // X serves placeholder metadata for suspended / removed / deleted / private
-    // posts. Without real content from the API, stop before returning so the
-    // saved item is not overwritten with an empty shell, and surface the reason.
-    if (sourcePlatform === "X" && !enrichedContent?.postText) {
-      const unavailableReason = detectXUnavailableReason(
-        cleanMetadataValue(
-          content($, [
-            'meta[property="og:description"]',
-            'meta[name="twitter:description"]',
-            'meta[name="description"]',
-          ]),
-        ),
-        cleanMetadataValue(
-          content($, [
-            'meta[property="og:title"]',
-            'meta[name="twitter:title"]',
-          ]),
-        ),
-      );
-      if (unavailableReason) throw new PostUnavailableError(unavailableReason);
-    }
     const youTubeMetadata =
       sourcePlatform === "YOUTUBE"
         ? await fetchYouTubeMetadata(finalUrl, html)
@@ -1277,6 +1298,58 @@ export async function fetchUrlMetadata(rawUrl: string) {
         : sourcePlatform === "PINTEREST"
           ? await fetchPinterestMetadata(finalUrl)
           : {};
+    // Instagram and Pinterest answer missing posts with a bare page: HTTP 200
+    // but no Open Graph tags and nothing from their oEmbed.
+    if (
+      (sourcePlatform === "INSTAGRAM" || sourcePlatform === "PINTEREST") &&
+      !platformMetadata.authorName &&
+      !platformMetadata.thumbnailUrl &&
+      !content($, ['meta[property="og:title"]', 'meta[property="og:image"]'])
+    ) {
+      throw new PostUnavailableError(UNAVAILABLE_MESSAGES.unavailable);
+    }
+    // Stop on posts the platform returns as a placeholder / login wall (no real
+    // content) because they were removed, made private, or never existed. The
+    // signal is trusted only when the platform fetch yielded no author, so a
+    // live post is never blocked.
+    if (
+      sourcePlatform === "X" ||
+      sourcePlatform === "THREADS" ||
+      sourcePlatform === "INSTAGRAM"
+    ) {
+      const hasRealContent =
+        sourcePlatform === "X"
+          ? Boolean(enrichedContent?.postText || enrichedContent?.authorName)
+          : Boolean(platformMetadata.authorName);
+      if (!hasRealContent) {
+        const reason = detectUnavailableFromMeta(
+          sourcePlatform,
+          content($, [
+            'meta[property="og:title"]',
+            'meta[name="twitter:title"]',
+          ]),
+          content($, [
+            'meta[property="og:description"]',
+            'meta[name="twitter:description"]',
+            'meta[name="description"]',
+          ]),
+        );
+        if (reason) throw new PostUnavailableError(reason);
+      }
+    }
+    // Without Open Graph tags an X page is just the app shell, whose "X" title
+    // must never replace a stored one.
+    const isXShell =
+      sourcePlatform === "X" &&
+      !content($, ['meta[property="og:title"]', 'meta[name="twitter:title"]']);
+    if (
+      isXShell &&
+      getXPostId(finalUrl.toString()) &&
+      !enrichedContent?.postText &&
+      !enrichedContent?.authorName
+    ) {
+      throw new MetadataFetchError();
+    }
     const discoveredMetadata = await fetchDiscoveredOEmbed($, finalUrl);
     const structuredAuthorName = findAuthorNameFromStructuredData($);
 
@@ -1287,7 +1360,9 @@ export async function fetchUrlMetadata(rawUrl: string) {
       cleanMetadataValue(
         content($, ['meta[property="og:title"]', 'meta[name="twitter:title"]']),
       ) ||
-      cleanMetadataValue($("title").first().text());
+      (isXShell
+        ? enrichedContent?.authorName && `${enrichedContent.authorName} on X`
+        : cleanMetadataValue($("title").first().text()));
     const description =
       youTubeMetadata?.description ||
       platformMetadata.description ||
@@ -1298,7 +1373,8 @@ export async function fetchUrlMetadata(rawUrl: string) {
           'meta[name="twitter:description"]',
           'meta[name="description"]',
         ]),
-      );
+      ) ||
+      enrichedContent?.postText;
     const fallbackThumbnailUrl =
       youTubeMetadata?.thumbnailUrl ||
       discoveredMetadata.thumbnailUrl ||

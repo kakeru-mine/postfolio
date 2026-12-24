@@ -3,6 +3,7 @@ import { apiError } from "@/lib/http";
 import { persistMetadataMedia } from "@/lib/image-storage";
 import { LiveBroadcastError } from "@/lib/live-broadcast";
 import { fetchUrlMetadata } from "@/lib/metadata";
+import { PostUnavailableError } from "@/lib/post-unavailable";
 import { prisma } from "@/lib/prisma";
 import {
   detectPlatform,
@@ -97,6 +98,9 @@ export async function POST(request: NextRequest) {
     } catch (error) {
       // Live broadcasts have no stable content to save, so reject outright.
       if (error instanceof LiveBroadcastError) throw error;
+      // Deleted, suspended or private posts have nothing to save either. An
+      // ambiguous login wall may hide a live post, so those are still saved.
+      if (error instanceof PostUnavailableError && error.certain) throw error;
       // Otherwise saving the URL is more important than metadata enrichment.
     }
 
