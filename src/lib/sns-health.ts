@@ -1,9 +1,12 @@
 import type { SourcePlatform } from "@prisma/client";
-import { fetchUrlMetadataWithFallback } from "@/lib/metadata";
+import {
+  fetchUrlMetadataWithFallback,
+  isXGeneratedImage,
+} from "@/lib/metadata";
 import { platformLabel } from "@/lib/platform";
 import { PostUnavailableError } from "@/lib/post-unavailable";
 
-// Long-lived public posts, two per platform so that one being deleted is not
+// Long-lived public posts, at least two per platform so that one being deleted is not
 // mistaken for the platform breaking. `author` guards against garbled parsing.
 const LIVE_POSTS: Array<{
   platform: SourcePlatform;
@@ -15,6 +18,12 @@ const LIVE_POSTS: Array<{
     platform: "X",
     url: "https://x.com/Interior/status/463440424141459456",
     author: /^U\.S\. Department of the Interior/,
+  },
+  {
+    // Video posts get their thumbnail a different way from photo posts.
+    platform: "X",
+    url: "https://x.com/SpaceX/status/1732824684683784516",
+    author: /^SpaceX/,
   },
   {
     platform: "INSTAGRAM",
@@ -114,7 +123,8 @@ const MISSING_POSTS: Array<{ platform: SourcePlatform; url: string }> = [
 ];
 
 // Two rounds plus the pause and the email must fit the route's 60s limit.
-const CHECK_TIMEOUT_MS = 18_000;
+const CHECK_TIMEOUT_MS = 16_000;
+const IMAGE_TIMEOUT_MS = 5_000;
 const RETRY_DELAY_MS = 6_000;
 
 type PostCheck = {
@@ -122,13 +132,15 @@ type PostCheck = {
   url: string;
   problem?: string;
   usedFallback?: boolean;
+  /** The platform says the post is gone, so the sample itself is suspect. */
+  gone?: boolean;
 };
 
 export type PlatformStatus =
   | "ok"
   // Working, but only through an automatic fallback.
   | "fallback"
-  // One of the two sample posts fails; most likely that post was deleted.
+  // A sample post was deleted while the others still work.
   | "sample"
   | "broken";
 
@@ -176,7 +188,11 @@ function summarizePlatform(
     (check) => `${check.problem}\n    ${check.url}`,
   );
 
-  if (failedLive.length === live.length || failedMissing.length > 0) {
+  if (
+    failedLive.length === live.length ||
+    failedLive.some((check) => !check.gone) ||
+    failedMissing.length > 0
+  ) {
     return { platform, status: "broken", problems };
   }
   if (live.some((check) => check.usedFallback)) {
@@ -202,6 +218,11 @@ async function checkLivePost({
       problems.push("本文なし");
     }
     if (!metadata.thumbnailUrl) problems.push("サムネイルなし");
+    else if (!usedFallback && isXGeneratedImage(metadata.thumbnailUrl)) {
+      problems.push("サムネイルが不安定なURL");
+    } else if (!(await canLoadImage(metadata.thumbnailUrl))) {
+      problems.push("サムネイル画像を表示できない");
+    }
     if (!metadata.authorName) problems.push("投稿者名なし");
     else if (!author.test(metadata.authorName)) {
       problems.push(`投稿者名が想定外「${metadata.authorName.slice(0, 40)}」`);
@@ -213,7 +234,12 @@ async function checkLivePost({
       problem: problems.length ? problems.join("、") : undefined,
     };
   } catch (error) {
-    return { platform, url, problem: `取得失敗: ${errorMessage(error)}` };
+    return {
+      platform,
+      url,
+      problem: `取得失敗: ${errorMessage(error)}`,
+      gone: error instanceof PostUnavailableError,
+    };
   }
 }
 
@@ -235,6 +261,27 @@ async function checkMissingPost({
       url,
       problem: `存在しない投稿を判別できない: ${errorMessage(error)}`,
     };
+  }
+}
+
+async function canLoadImage(url: string) {
+  try {
+    const response = await fetch(url, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+    });
+    await response.body?.cancel();
+    return (
+      response.ok &&
+      (response.headers.get("content-type") ?? "").startsWith("image/")
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -271,7 +318,7 @@ export function shouldNotify(health: PlatformHealth[], now = new Date()) {
 const STATUS_LABELS: Record<PlatformStatus, string> = {
   ok: "正常",
   fallback: "自動修復で動作中",
-  sample: "確認用の投稿1件に問題あり",
+  sample: "確認用の投稿が消えています",
   broken: "故障",
 };
 
@@ -313,7 +360,7 @@ export function formatHealthReport(health: PlatformHealth[]) {
   }
   if (sample) {
     lines.push(
-      "【確認用の投稿】同じSNSのもう1件は正常なので、投稿が削除された可能性があります。",
+      "【確認用の投稿】同じSNSの別の投稿は正常なので、投稿が削除された可能性があります。",
       "src/lib/sns-health.ts の該当URLを差し替えてください。",
     );
   }

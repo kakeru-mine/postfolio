@@ -1189,6 +1189,27 @@ async function fetchPlatformFallbackMetadata(
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (compatible; PostfolioBot/0.1; +https://example.com)";
 
+/** X renders these preview images on demand, and they fail intermittently. */
+export function isXGeneratedImage(url: string | undefined) {
+  return Boolean(url?.startsWith("https://jf.x.com/"));
+}
+
+// The page preloads the original video thumbnail or link-card image, which
+// unlike the generated preview is a plain, long-lived CDN file.
+function findXOriginalImage($: cheerio.CheerioAPI) {
+  const href = $('link[rel="preload"][as="image"]')
+    .toArray()
+    .map((element) => $(element).attr("href") ?? "")
+    .find((value) => value.startsWith("https://pbs.twimg.com/"));
+  if (!href) return undefined;
+
+  const url = new URL(href);
+  if (url.pathname.includes("video_thumb/")) {
+    url.searchParams.set("name", "large");
+  }
+  return url.toString();
+}
+
 const FACEBOOK_USER_AGENT = "facebookexternalhit/1.1";
 const TWITTER_USER_AGENT = "Twitterbot/1.0";
 
@@ -1458,13 +1479,16 @@ async function fetchPageMetadata(rawUrl: string, userAgent: string) {
         ]),
       ) ||
       enrichedContent?.postText;
+    const pageImageUrl = content($, [
+      'meta[property="og:image"]',
+      'meta[name="twitter:image"]',
+    ]);
     const fallbackThumbnailUrl =
       youTubeMetadata?.thumbnailUrl ||
       discoveredMetadata.thumbnailUrl ||
-      content($, [
-        'meta[property="og:image"]',
-        'meta[name="twitter:image"]',
-      ]);
+      (sourcePlatform === "X" && isXGeneratedImage(pageImageUrl)
+        ? findXOriginalImage($) || pageImageUrl
+        : pageImageUrl);
     const thumbnailUrl =
       platformMetadata.thumbnailUrl ||
       (sourcePlatform === "THREADS" &&
