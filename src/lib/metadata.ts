@@ -2,7 +2,10 @@ import * as cheerio from "cheerio";
 import type { SourcePlatform } from "@prisma/client";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { assertNotLiveBroadcast } from "@/lib/live-broadcast";
+import {
+  LiveBroadcastError,
+  assertNotLiveBroadcast,
+} from "@/lib/live-broadcast";
 import { detectPlatform } from "@/lib/platform";
 import { ensureSystemCa } from "@/lib/system-ca";
 import { fetchXContent, getXPostId } from "@/lib/x-content";
@@ -1186,16 +1189,96 @@ async function fetchPlatformFallbackMetadata(
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (compatible; PostfolioBot/0.1; +https://example.com)";
 
+const FACEBOOK_USER_AGENT = "facebookexternalhit/1.1";
+const TWITTER_USER_AGENT = "Twitterbot/1.0";
+
+// Platforms change which user agents they serve Open Graph tags to without
+// notice, so each has fallbacks that take over when the first stops working.
 // X answers unknown user agents with an empty app shell (title "X", no Open
 // Graph tags, HTTP 200 even for deleted posts). Twitterbot gets the full tags:
 // author, text, image and the 404 / suspended placeholders.
-function pageUserAgent(url: URL) {
+function pageUserAgents(url: URL) {
   return detectPlatform(url.hostname) === "X"
-    ? "Twitterbot/1.0"
-    : DEFAULT_USER_AGENT;
+    ? [TWITTER_USER_AGENT, FACEBOOK_USER_AGENT, DEFAULT_USER_AGENT]
+    : [DEFAULT_USER_AGENT, FACEBOOK_USER_AGENT, TWITTER_USER_AGENT];
+}
+
+// Every post on these platforms has a preview image, so a missing one means the
+// fetch was incomplete rather than that the post has none.
+const ALWAYS_HAS_THUMBNAIL: SourcePlatform[] = [
+  "X",
+  "INSTAGRAM",
+  "TIKTOK",
+  "YOUTUBE",
+];
+
+// Do not start another attempt after this long; the calling routes stop at 60s.
+const RETRY_BUDGET_MS = 25_000;
+
+type PageMetadata = Awaited<ReturnType<typeof fetchPageMetadata>>;
+
+function isCompleteMetadata(metadata: PageMetadata) {
+  if (!metadata.title) return false;
+  return ALWAYS_HAS_THUMBNAIL.includes(metadata.sourcePlatform)
+    ? Boolean(metadata.thumbnailUrl)
+    : Boolean(metadata.thumbnailUrl || metadata.description);
+}
+
+function countFilledFields(metadata: PageMetadata) {
+  return [
+    metadata.title,
+    metadata.description,
+    metadata.thumbnailUrl,
+    metadata.authorName,
+  ].filter(Boolean).length;
+}
+
+/**
+ * Fetches metadata, moving on to the next user agent when a platform returns an
+ * incomplete page. `usedFallback` tells the daily check that the preferred user
+ * agent has stopped working.
+ */
+export async function fetchUrlMetadataWithFallback(
+  rawUrl: string,
+): Promise<{ metadata: PageMetadata; usedFallback: boolean }> {
+  const startedAt = Date.now();
+  let partial: PageMetadata | undefined;
+  let firstError: unknown;
+
+  for (const [index, userAgent] of pageUserAgents(new URL(rawUrl)).entries()) {
+    if (index > 0 && Date.now() - startedAt > RETRY_BUDGET_MS) break;
+    try {
+      const metadata = await fetchPageMetadata(rawUrl, userAgent);
+      if (isCompleteMetadata(metadata)) {
+        if (index > 0) {
+          console.warn(
+            `Metadata fallback in use: ${metadata.sourcePlatform} via ${userAgent}`,
+          );
+        }
+        return { metadata, usedFallback: index > 0 };
+      }
+      if (
+        !partial ||
+        countFilledFields(metadata) > countFilledFields(partial)
+      ) {
+        partial = metadata;
+      }
+    } catch (error) {
+      if (error instanceof LiveBroadcastError) throw error;
+      if (error instanceof PostUnavailableError && error.certain) throw error;
+      firstError ??= error;
+    }
+  }
+
+  if (partial) return { metadata: partial, usedFallback: false };
+  throw firstError;
 }
 
 export async function fetchUrlMetadata(rawUrl: string) {
+  return (await fetchUrlMetadataWithFallback(rawUrl)).metadata;
+}
+
+async function fetchPageMetadata(rawUrl: string, userAgent: string) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
 
@@ -1207,7 +1290,7 @@ export async function fetchUrlMetadata(rawUrl: string) {
       await assertPublicUrl(url);
       response = await fetch(url, {
         headers: {
-          "User-Agent": pageUserAgent(url),
+          "User-Agent": userAgent,
           Accept: "text/html,application/xhtml+xml",
         },
         redirect: "manual",
